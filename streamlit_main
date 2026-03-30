@@ -1,0 +1,298 @@
+import streamlit as st
+from PIL import Image
+import json
+import hashlib
+import io
+
+from ocr import ocr_from_image
+from todo_generator import generate_todo_with_llm
+
+# =========================================
+# ユーティリティ
+# =========================================
+def get_image_hash(image: Image.Image) -> str:
+    """画像内容から一意のハッシュを作る"""
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return hashlib.md5(buffer.getvalue()).hexdigest()
+
+
+def normalize_tasks(raw_tasks):
+    """
+    バックエンドから返る tasks を
+    フロントで扱いやすい文字列リストにそろえる
+    """
+    normalized = []
+
+    if not isinstance(raw_tasks, list):
+        return normalized
+
+    for task in raw_tasks:
+        if isinstance(task, dict):
+            text = str(task.get("task", "")).strip()
+        else:
+            text = str(task).strip()
+
+        if text:
+            normalized.append(text)
+
+    return normalized
+
+
+def reset_analysis_state():
+    """画像が変わったときに解析結果だけ消す"""
+    for key in ["result", "ocr_text", "editable_tasks"]:
+        if key in st.session_state:
+            del st.session_state[key]
+
+
+# =========================================
+# ページ設定
+# =========================================
+st.set_page_config(
+    page_title="みーとぅーりすと🍖",
+    page_icon="🍖",
+    layout="wide"
+)
+
+st.title("みーとぅーりすと🍖")
+st.caption("手書きメモ・ノート・ホワイトボードの画像をアップロードして、Todoリストに変換します")
+
+st.divider()
+
+# =========================================
+# セッション状態の初期化
+# =========================================
+if "confirmed_todos" not in st.session_state:
+    st.session_state["confirmed_todos"] = []
+
+if "editable_tasks" not in st.session_state:
+    st.session_state["editable_tasks"] = []
+
+if "last_image_hash" not in st.session_state:
+    st.session_state["last_image_hash"] = None
+
+# =========================================
+# 画面の骨組み
+# =========================================
+st.subheader("📷 写真を読み込む")
+
+tab1, tab2 = st.tabs(["📁 ファイルから選択", "📸 カメラで撮影"])
+
+uploaded_image = None
+
+with tab1:
+    upload_file = st.file_uploader(
+        "画像を選択してください",
+        type=["png", "jpg", "jpeg"],
+        label_visibility="collapsed"
+    )
+    if upload_file:
+        uploaded_image = Image.open(upload_file)
+
+with tab2:
+    camera_file = st.camera_input("カメラでメモを撮ってください")
+    if camera_file:
+        uploaded_image = Image.open(camera_file)
+
+# =========================================
+# メイン処理
+# =========================================
+if uploaded_image:
+    image_hash = get_image_hash(uploaded_image)
+
+    # 新しい画像に変わったら解析結果のみリセット
+    if st.session_state["last_image_hash"] != image_hash:
+        reset_analysis_state()
+        st.session_state["last_image_hash"] = image_hash
+
+    st.divider()
+
+    col_left, col_right = st.columns([1, 1], gap="large")
+
+    # -----------------------------------------
+    # 左：画像エリア
+    # -----------------------------------------
+    with col_left:
+        st.subheader("🖼️ アップロード画像")
+        st.image(uploaded_image, use_container_width=True)
+
+        analyze_clicked = st.button(
+            "🔍 この画像を解析する",
+            use_container_width=True
+        )
+
+    # -----------------------------------------
+    # 右：解析結果・TODO候補・TODOリスト
+    # -----------------------------------------
+    with col_right:
+        st.subheader("✅ AI解析結果")
+
+        # 解析ボタンが押されたときだけ実行
+        if analyze_clicked:
+            with st.spinner("AIが解析中です..."):
+                try:
+                    # OCR
+                    ocr_text = ocr_from_image(uploaded_image)
+
+                    if not ocr_text or not str(ocr_text).strip():
+                        st.warning("テキストを検出できませんでした。別の画像をお試しください。")
+                        st.stop()
+
+                    # TODO生成
+                    result = generate_todo_with_llm(ocr_text)
+
+                    if not isinstance(result, dict):
+                        st.error("解析結果の形式が不正です。")
+                        st.stop()
+
+                    if "tasks" not in result:
+                        st.error("解析結果に tasks が含まれていません。")
+                        st.stop()
+
+                    normalized_tasks = normalize_tasks(result["tasks"])
+
+                    st.session_state["result"] = result
+                    st.session_state["ocr_text"] = ocr_text
+                    st.session_state["editable_tasks"] = normalized_tasks
+
+                except RuntimeError as e:
+                    st.error(f"OCRエラー: {e}")
+                    st.stop()
+                except Exception as e:
+                    st.error(f"処理中にエラーが発生しました: {e}")
+                    st.stop()
+
+        if "result" not in st.session_state:
+            st.info("左側の画像を確認してから「この画像を解析する」を押してください。")
+
+        # =========================================
+        # 解析後の表示
+        # =========================================
+        if "result" in st.session_state and "ocr_text" in st.session_state:
+            result = st.session_state["result"]
+            ocr_text = st.session_state["ocr_text"]
+
+            # -----------------------------
+            # AIが抽出したTODO候補
+            # -----------------------------
+            st.subheader("📝 AIが抽出したTODO候補")
+
+            if st.session_state["editable_tasks"]:
+                for i, task in enumerate(st.session_state["editable_tasks"]):
+                    st.markdown(f"**候補 {i+1}**")
+                    col_task, col_add = st.columns([5, 1])
+
+                    with col_task:
+                        edited_task = st.text_input(
+                            f"TODO候補 {i+1}",
+                            value=task,
+                            key=f"candidate_task_{i}",
+                            label_visibility="collapsed"
+                        )
+                        st.session_state["editable_tasks"][i] = edited_task
+
+                    with col_add:
+                        st.write("")
+                        if st.button("追加", key=f"add_candidate_{i}", use_container_width=True):
+                            cleaned_task = edited_task.strip()
+                            if cleaned_task:
+                                st.session_state["confirmed_todos"].append({
+                                    "text": cleaned_task,
+                                    "done": False
+                                })
+                                st.success(f"「{cleaned_task}」をTODOに追加しました")
+                            else:
+                                st.warning("空のTODOは追加できません")
+            else:
+                st.info("TODO候補が見つかりませんでした。")
+
+            st.divider()
+
+            # -----------------------------
+            # 確定したTODOリスト本体
+            # -----------------------------
+            st.subheader("✅ 確定したTODOリスト")
+
+            if st.session_state["confirmed_todos"]:
+                delete_index = None
+
+                for i, todo in enumerate(st.session_state["confirmed_todos"]):
+                    col_done, col_text, col_delete = st.columns([1, 5, 1])
+
+                    with col_done:
+                        st.session_state["confirmed_todos"][i]["done"] = st.checkbox(
+                            "完了",
+                            value=todo["done"],
+                            key=f"done_{i}",
+                            label_visibility="collapsed"
+                        )
+
+                    with col_text:
+                        updated_text = st.text_input(
+                            f"確定TODO {i+1}",
+                            value=todo["text"],
+                            key=f"confirmed_text_{i}",
+                            label_visibility="collapsed"
+                        )
+                        st.session_state["confirmed_todos"][i]["text"] = updated_text
+
+                    with col_delete:
+                        if st.button("削除", key=f"delete_{i}", use_container_width=True):
+                            delete_index = i
+
+                if delete_index is not None:
+                    deleted = st.session_state["confirmed_todos"].pop(delete_index)
+                    st.success(f"「{deleted['text']}」を削除しました")
+                    st.rerun()
+            else:
+                st.info("まだTODOは追加されていません。")
+
+            st.divider()
+
+            # -----------------------------
+            # OCRテキスト確認
+            # -----------------------------
+            with st.expander("🔍 OCR読み取り結果（生テキスト）"):
+                st.text(ocr_text)
+
+            # -----------------------------
+            # Markdown / JSON 表示
+            # -----------------------------
+            tab_md, tab_json = st.tabs(["📋 Markdown", "{ } JSON"])
+
+            with tab_md:
+                markdown_text = result.get("markdown", "")
+                if markdown_text:
+                    st.code(markdown_text, language="markdown")
+                    st.download_button(
+                        label="💾 .md としてダウンロード",
+                        data=markdown_text,
+                        file_name="todo.md",
+                        mime="text/markdown",
+                        use_container_width=True
+                    )
+                else:
+                    st.info("Markdownデータはありません。")
+
+            with tab_json:
+                json_text = json.dumps(result.get("tasks", []), ensure_ascii=False, indent=2)
+                st.code(json_text, language="json")
+                st.download_button(
+                    label="💾 .json としてダウンロード",
+                    data=json_text,
+                    file_name="todo.json",
+                    mime="application/json",
+                    use_container_width=True
+                )
+
+else:
+    st.info("👆 上のタブから画像を選択またはカメラで撮影してください")
+    st.markdown("""
+    **対応している画像の例**
+    - 📝 手書きメモ
+    - 📓 ノート
+    - 🖊️ ホワイトボード
+    - 📄 印刷された文書
+    - 📋 会議メモ
+    """)
